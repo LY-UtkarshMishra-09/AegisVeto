@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Agent, Upstream, SchemaPin } from '../types';
-import { Cpu, Network, Key, Plus, Check, Copy, ArrowRight, X } from 'lucide-react';
+import { Cpu, Network, Key, Plus, Check, Copy, ArrowRight, X, GitBranch, Terminal } from 'lucide-react';
+import { ConnectDrawer } from '../components/ConnectDrawer';
 
 interface InventoryViewProps {
   agents: Agent[];
@@ -22,9 +23,31 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   // Token Minting Modal State
   const [mintModalAgent, setMintModalAgent] = useState<Agent | null>(null);
   const [mintedToken, setMintedToken] = useState<string | null>(null);
+  const [mintedTokensByAgent, setMintedTokensByAgent] = useState<Record<string, string>>({});
   const [mintExpiresAt, setMintExpiresAt] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [isMinting, setIsMinting] = useState(false);
+
+  // Connect Drawer State
+  const [connectDrawerOpen, setConnectDrawerOpen] = useState(false);
+  const [connectAgent, setConnectAgent] = useState<Agent | null>(null);
+  const [connectUpstream, setConnectUpstream] = useState<Upstream | null>(null);
+
+  // Delegation Modal State
+  const [delegateParentAgent, setDelegateParentAgent] = useState<Agent | null>(null);
+  const [delegateTargetId, setDelegateTargetId] = useState('');
+  const [delegateParentSessId, setDelegateParentSessId] = useState('');
+  const [delegateRequestedUpstreams, setDelegateRequestedUpstreams] = useState('');
+  const [isDelegating, setIsDelegating] = useState(false);
+  const [delegateError, setDelegateError] = useState<string | null>(null);
+  const [delegateResult, setDelegateResult] = useState<{
+    token: string;
+    session_id: string;
+    delegationChain: string[];
+    allowedUpstreams: string[];
+    inheritedTaint: string;
+  } | null>(null);
+  const [copiedDelegateToken, setCopiedDelegateToken] = useState(false);
 
   // New Agent Drawer State
   const [showNewAgentDrawer, setShowNewAgentDrawer] = useState(false);
@@ -68,6 +91,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       if (res.ok) {
         const data = await res.json();
         setMintedToken(data.token);
+        setMintedTokensByAgent((prev) => ({ ...prev, [agent.id]: data.token }));
         setMintExpiresAt(data.expires_at);
       }
     } finally {
@@ -83,6 +107,38 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       // Reload pins
       const updated = await fetch(`http://localhost:3000/v1/upstreams/${upstreamId}/pins`).then((r) => r.json());
       setPinsMap((prev) => ({ ...prev, [upstreamId]: updated }));
+    }
+  };
+
+  const handleMintDelegated = async () => {
+    if (!delegateParentAgent || !delegateTargetId.trim() || !delegateParentSessId.trim()) return;
+    setIsDelegating(true);
+    setDelegateError(null);
+    setDelegateResult(null);
+    try {
+      const requested = delegateRequestedUpstreams
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetch(`http://localhost:3000/v1/agents/${delegateParentAgent.id}/delegate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetAgentId: delegateTargetId.trim(),
+          parentSessionId: delegateParentSessId.trim(),
+          ...(requested.length > 0 ? { requestedUpstreams: requested } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setDelegateError(data.error || `Delegation failed (${res.status})`);
+      } else {
+        setDelegateResult(data);
+      }
+    } catch {
+      setDelegateError('Failed to reach Control Plane at http://localhost:3000.');
+    } finally {
+      setIsDelegating(false);
     }
   };
 
@@ -146,12 +202,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <th className="py-2.5 px-5 font-normal">Display Name</th>
                 <th className="py-2.5 px-5 font-normal">Enforcement Posture</th>
                 <th className="py-2.5 px-5 font-normal">Allowed Upstreams</th>
+                <th className="py-2.5 px-5 font-normal">Delegation</th>
                 <th className="py-2.5 px-5 font-normal">Key Fingerprint</th>
                 <th className="py-2.5 px-5 font-normal text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1E1E22] font-mono">
-              {agents.map((agent) => (
+              {agents.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-12 px-5 text-center text-xs text-[#8E95A2]">
+                    No agents registered. Click Register Agent to provision an Ed25519 identity.
+                  </td>
+                </tr>
+              ) : agents.map((agent) => (
                 <tr key={agent.id} className="hover:bg-[#09090B] transition-colors">
                   <td className="py-3 px-5 text-[#F4F6F8] font-medium">{agent.id}</td>
                   <td className="py-3 px-5 text-[#8E95A2]">{agent.name}</td>
@@ -184,10 +247,41 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       ? agent.allowed_upstreams.join(', ')
                       : 'all (*)'}
                   </td>
+                  <td className="py-3 px-5 text-[#8E95A2]">
+                    <span className="text-[10px] px-1.5 py-0.5 border border-[#1E1E22] text-[#8E95A2]">
+                      Max Depth: 3
+                    </span>
+                  </td>
                   <td className="py-3 px-5 text-[#8E95A2] tabular-nums">
                     {agent.key_fingerprint || 'ed25519-default'}
                   </td>
-                  <td className="py-3 px-5 text-right">
+                  <td className="py-3 px-5 text-right space-x-2">
+                    <button
+                      onClick={() => {
+                        setConnectAgent(agent);
+                        setConnectUpstream(null);
+                        setConnectDrawerOpen(true);
+                      }}
+                      className="px-2 py-1 border border-[#1E1E22] hover:border-[#4D8BFF] text-[#F4F6F8] text-[11px] inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <Terminal className="w-3 h-3 text-[#4D8BFF]" />
+                      Connect
+                    </button>
+                    <button
+                      onClick={() => {
+                        const firstOther = agents.find((a) => a.id !== agent.id)?.id || agent.id;
+                        setDelegateParentAgent(agent);
+                        setDelegateTargetId(firstOther);
+                        setDelegateParentSessId(`sess_${agent.id}_root`);
+                        setDelegateRequestedUpstreams('');
+                        setDelegateError(null);
+                        setDelegateResult(null);
+                      }}
+                      className="px-2 py-1 border border-[#1E1E22] hover:border-[#4D8BFF] text-[#8E95A2] hover:text-[#F4F6F8] text-[11px] inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <GitBranch className="w-3 h-3 text-[#4D8BFF]" />
+                      Delegate
+                    </button>
                     <button
                       onClick={() => {
                         setMintModalAgent(agent);
@@ -206,8 +300,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </table>
         ) : (
           /* UPSTREAMS & SCHEMA PINS TABLE */
-          <div className="divide-y divide-[#1E1E22]">
-            {upstreams.map((ups) => {
+            <div className="divide-y divide-[#1E1E22]">
+            {upstreams.length === 0 ? (
+              <div className="py-12 px-5 text-center text-xs font-mono text-[#8E95A2]">
+                No upstreams registered. Click Register Upstream to configure an MCP or HTTP server.
+              </div>
+            ) : upstreams.map((ups) => {
               const isExpanded = expandedUpstreamId === ups.id;
               const pins = pinsMap[ups.id] || [];
               return (
@@ -239,6 +337,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     </div>
 
                     <div className="text-xs font-mono text-[#8E95A2] flex items-center gap-3">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConnectAgent(null);
+                          setConnectUpstream(ups);
+                          setConnectDrawerOpen(true);
+                        }}
+                        className="px-2 py-1 border border-[#1E1E22] hover:border-[#4D8BFF] text-[#F4F6F8] text-[11px] inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <Terminal className="w-3 h-3 text-[#4D8BFF]" />
+                        Connect
+                      </button>
                       <span>{pins.length > 0 ? `${pins.length} schema pins` : 'Expand pins'}</span>
                       <ArrowRight
                         className={`w-3.5 h-3.5 transform transition-transform ${
@@ -318,6 +428,135 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Data Plane Connection Slide-Over Drawer */}
+      <ConnectDrawer
+        isOpen={connectDrawerOpen}
+        onClose={() => setConnectDrawerOpen(false)}
+        agent={connectAgent}
+        upstream={connectUpstream}
+        agents={agents}
+        upstreams={upstreams}
+        mintedToken={
+          connectAgent
+            ? mintedTokensByAgent[connectAgent.id] || null
+            : agents[0]
+            ? mintedTokensByAgent[agents[0].id] || null
+            : null
+        }
+      />
+
+      {/* Mint Delegated Token Modal (Permission Diminishment) */}
+      {delegateParentAgent && (
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-50">
+          <div className="w-full max-w-lg bg-[#09090B] border border-[#1E1E22] p-5 font-mono text-xs space-y-4">
+            <div className="flex items-center justify-between border-b border-[#1E1E22] pb-3">
+              <span className="font-medium text-[#F4F6F8] flex items-center gap-1.5">
+                <GitBranch className="w-4 h-4 text-[#4D8BFF]" />
+                Mint Delegated Token ({delegateParentAgent.id} → Target)
+              </span>
+              <button
+                onClick={() => setDelegateParentAgent(null)}
+                className="text-[#8E95A2] hover:text-[#F4F6F8]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-[#8E95A2] block mb-1">Target Agent</label>
+                <select
+                  value={delegateTargetId}
+                  onChange={(e) => setDelegateTargetId(e.target.value)}
+                  className="w-full bg-[#000000] border border-[#1E1E22] px-2.5 py-1.5 text-xs text-[#F4F6F8] focus:outline-none focus:border-[#4D8BFF]"
+                >
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.id} ({a.mode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-[#8E95A2] block mb-1">Parent Session ID</label>
+                <input
+                  type="text"
+                  value={delegateParentSessId}
+                  onChange={(e) => setDelegateParentSessId(e.target.value)}
+                  className="w-full bg-[#000000] border border-[#1E1E22] px-2.5 py-1.5 text-xs text-[#F4F6F8] focus:outline-none focus:border-[#4D8BFF]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="text-[#8E95A2] block mb-1">Requested Upstreams (optional narrowing)</label>
+              <input
+                type="text"
+                placeholder="Leave blank for automatic intersection"
+                value={delegateRequestedUpstreams}
+                onChange={(e) => setDelegateRequestedUpstreams(e.target.value)}
+                className="w-full bg-[#000000] border border-[#1E1E22] px-2.5 py-1.5 text-xs text-[#F4F6F8] focus:outline-none focus:border-[#4D8BFF]"
+              />
+            </div>
+
+            {delegateError && (
+              <div className="p-2.5 border border-[#EF4444]/50 bg-[#EF4444]/10 text-[#EF4444] text-[11px]">
+                {delegateError}
+              </div>
+            )}
+
+            {delegateResult && (
+              <div className="p-3 bg-[#000000] border border-[#1E1E22] space-y-2 text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-[#8E95A2]">Delegation Chain:</span>
+                  <span className="text-[#4D8BFF]">{delegateResult.delegationChain.join(' → ')}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#8E95A2]">Narrowed Upstreams:</span>
+                  <span className="text-[#F4F6F8]">
+                    {delegateResult.allowedUpstreams.length > 0
+                      ? delegateResult.allowedUpstreams.join(', ')
+                      : '(none)'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#8E95A2]">Inherited Taint:</span>
+                  <span className={delegateResult.inheritedTaint === 'CLEAN' ? 'text-[#F4F6F8]' : 'text-[#EF4444]'}>
+                    {delegateResult.inheritedTaint}
+                  </span>
+                </div>
+                <div className="pt-1 border-t border-[#1E1E22] break-all text-[#8E95A2] max-h-24 overflow-auto">
+                  {delegateResult.token}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#1E1E22]">
+              {delegateResult && (
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(delegateResult.token);
+                    setCopiedDelegateToken(true);
+                    setTimeout(() => setCopiedDelegateToken(false), 2000);
+                  }}
+                  className="px-3 py-1.5 border border-[#1E1E22] text-[#F4F6F8] flex items-center gap-1.5"
+                >
+                  {copiedDelegateToken ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedDelegateToken ? 'Copied' : 'Copy JWT'}
+                </button>
+              )}
+              <button
+                disabled={isDelegating}
+                onClick={handleMintDelegated}
+                className="px-3 py-1.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-[#F4F6F8] font-medium disabled:opacity-50"
+              >
+                {isDelegating ? 'Delegating...' : 'Mint Delegated Token'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Mint JWT Token Modal */}
       {mintModalAgent && (

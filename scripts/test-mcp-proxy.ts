@@ -17,6 +17,16 @@ const policyPath = path.join(rootDir, 'policy.yaml');
 const sandboxDir = path.join(rootDir, 'sandbox');
 const proxyScript = path.join(rootDir, 'core', 'src', 'mcp', 'proxy.ts');
 const mockCommsScript = path.join(rootDir, 'core', 'src', 'mcp', 'mock-comms-server.ts');
+const testDbPath = path.join(rootDir, 'aegisveto_test_mcp_proxy.db');
+process.env.AEGIS_DB_PATH = testDbPath;
+
+function cleanupTestDb() {
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.unlinkSync(`${testDbPath}${suffix}`);
+    } catch {}
+  }
+}
 const filesystemServerEntry = path.join(
   rootDir,
   'core',
@@ -41,6 +51,7 @@ async function testFilesystemProxy() {
       filesystemServerEntry,
       sandboxDir,
     ],
+    env: { ...process.env, AEGIS_DB_PATH: testDbPath } as Record<string, string>,
   });
 
   const client = new Client(
@@ -96,6 +107,7 @@ async function testMockCommsProxy() {
       'tsx',
       mockCommsScript,
     ],
+    env: { ...process.env, AEGIS_DB_PATH: testDbPath } as Record<string, string>,
   });
 
   const client = new Client(
@@ -164,13 +176,19 @@ async function testMockCommsProxy() {
 
 async function runAll() {
   console.log('Starting AegisVeto MCP Proxy Integration Verification...');
-  await testFilesystemProxy();
-  await testMockCommsProxy();
-  console.log('\n=== ALL MCP PROXY INTEGRATION CHECKS PASSED ===\n');
-  process.exit(0);
+  try {
+    await testFilesystemProxy();
+    await testMockCommsProxy();
+    console.log('\n=== ALL MCP PROXY INTEGRATION CHECKS PASSED ===\n');
+  } finally {
+    cleanupTestDb();
+  }
 }
 
-runAll().catch((err) => {
-  console.error('\nIntegration Test FAILED:', err);
-  process.exit(1);
-});
+runAll()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('\nIntegration Test FAILED:', err);
+    cleanupTestDb();
+    process.exit(1);
+  });

@@ -14,58 +14,48 @@ function findRepoRoot(): string {
 dotenv.config({ path: path.join(findRepoRoot(), '.env') });
 dotenv.config();
 
-export interface VaultSecretResolution {
-  env: Record<string, string>;
-  headers: Record<string, string>;
-  token?: string;
+/**
+ * Resolves an upstream secret strictly from process.env using the prefix AEGIS_VAULT_<REF>.
+ * Ref names are sanitized to uppercase alphanumeric + underscores. Returns null if unset.
+ */
+export function resolveUpstreamSecret(vaultSecretRef?: string | null): string | null {
+  if (!vaultSecretRef || !vaultSecretRef.trim()) {
+    return null;
+  }
+
+  const sanitizedRef = vaultSecretRef
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]/g, '_');
+
+  const envKey = `AEGIS_VAULT_${sanitizedRef}`;
+  const value = process.env[envKey];
+  return value && value.length > 0 ? value : null;
 }
 
-/**
- * Resolves upstream secrets from environment via AEGIS_VAULT_* prefix.
- * Secrets are injected into headers/env ONLY after a tool call clears Layer 1.
- */
-export function resolveUpstreamSecret(
-  vaultSecretRef: string | null | undefined
-): VaultSecretResolution {
-  if (!vaultSecretRef) {
-    return { env: {}, headers: {} };
+export function resolveVaultInjection(vaultSecretRef?: string | null): {
+  env: Record<string, string>;
+  headers: Record<string, string>;
+  secret: string | null;
+} {
+  const secret = resolveUpstreamSecret(vaultSecretRef);
+  if (!secret || !vaultSecretRef) {
+    return { env: {}, headers: {}, secret: null };
   }
 
-  const env: Record<string, string> = {};
-  const headers: Record<string, string> = {};
+  const sanitizedRef = vaultSecretRef
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]/g, '_');
 
-  const cleanKey = vaultSecretRef.toUpperCase().replace(/[^A-Z0-9_]/g, '_');
-  const primaryKey = `AEGIS_VAULT_${cleanKey}`;
-
-  // Check primary env variables
-  const directValue =
-    process.env[primaryKey] ||
-    process.env[`AEGIS_VAULT_${vaultSecretRef}`] ||
-    process.env[vaultSecretRef];
-
-  if (directValue) {
-    env[cleanKey] = directValue;
-    env[vaultSecretRef] = directValue;
-    headers['Authorization'] = directValue.startsWith('Bearer ')
-      ? directValue
-      : `Bearer ${directValue}`;
-    return { env, headers, token: directValue };
-  }
-
-  // Check granular variables like AEGIS_VAULT_<REF>_HEADER_<NAME>
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v && k.startsWith(primaryKey)) {
-      const suffix = k.slice(primaryKey.length).replace(/^_/, '');
-      if (suffix.startsWith('HEADER_')) {
-        const headerName = suffix.replace(/^HEADER_/, '').replace(/_/g, '-');
-        headers[headerName] = v;
-      } else if (suffix === 'HEADER') {
-        headers['Authorization'] = v;
-      } else {
-        env[suffix || cleanKey] = v;
-      }
-    }
-  }
-
-  return { env, headers, token: directValue };
+  return {
+    env: {
+      [`AEGIS_VAULT_${sanitizedRef}`]: secret,
+      [sanitizedRef]: secret,
+    },
+    headers: {
+      Authorization: secret.startsWith('Bearer ') ? secret : `Bearer ${secret}`,
+    },
+    secret,
+  };
 }

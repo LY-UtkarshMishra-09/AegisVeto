@@ -22,6 +22,7 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({
   const [isGeneratingRule, setIsGeneratingRule] = useState(false);
   const [isApplyingRule, setIsApplyingRule] = useState(false);
   const [ruleAppliedSuccess, setRuleAppliedSuccess] = useState(false);
+  const [ruleError, setRuleError] = useState<string | null>(null);
   const [suggestedRule, setSuggestedRule] = useState<{ suggestedYaml: string; explanation: string } | null>(null);
 
   // Tick timer for SLA countdown
@@ -52,6 +53,7 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({
     if (!selectedItem) return;
     setIsGeneratingRule(true);
     setSuggestedRule(null);
+    setRuleError(null);
     setShowRuleModal(true);
     try {
       const res = await fetch('http://localhost:3000/v1/policies/suggest', {
@@ -67,16 +69,10 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({
         const data = await res.json();
         setSuggestedRule(data);
       } else {
-        setSuggestedRule({
-          suggestedYaml: `tools:\n  ${selectedItem.toolName}:\n    action: require_approval\n    class: egress\n`,
-          explanation: `Restricts '${selectedItem.toolName}' to require human operator approval for subsequent invocations.`,
-        });
+        setRuleError(`Control Plane returned ${res.status}: unable to generate policy suggestion.`);
       }
     } catch {
-      setSuggestedRule({
-        suggestedYaml: `tools:\n  ${selectedItem.toolName}:\n    action: require_approval\n    class: egress\n`,
-        explanation: `Restricts '${selectedItem.toolName}' to require human operator approval for subsequent invocations.`,
-      });
+      setRuleError('Unable to reach Control Plane at http://localhost:3000.');
     } finally {
       setIsGeneratingRule(false);
     }
@@ -220,11 +216,11 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({
                   </div>
                 </div>
 
-                {/* Layer 2 AI Semantic Assessment */}
+                {/* Internal Intent Auditor Agent Assessment */}
                 <div className="p-5 space-y-3">
                   <div className="text-xs font-mono text-[#F4F6F8] font-medium flex items-center gap-2 uppercase">
                     <Brain className="w-3.5 h-3.5 text-[#4D8BFF]" />
-                    Layer 2 Semantic Security Brain
+                    Internal Intent Auditor Agent
                   </div>
 
                   <div className="p-3.5 border border-[#1E1E22] bg-[#000000] space-y-2 font-mono text-xs">
@@ -232,7 +228,11 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({
                       <span className="text-[#8E95A2]">AI Risk Score:</span>
                       <span
                         className={`font-medium ${
-                          (selectedItem.aiRiskScore ?? 78) > 60 ? 'text-[#EF4444]' : 'text-[#4D8BFF]'
+                          selectedItem.aiRiskScore === null
+                            ? 'text-[#8E95A2]'
+                            : selectedItem.aiRiskScore > 60
+                            ? 'text-[#EF4444]'
+                            : 'text-[#4D8BFF]'
                         }`}
                       >
                         {selectedItem.aiRiskScore !== null
@@ -243,8 +243,20 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({
 
                     <div className="flex items-center justify-between">
                       <span className="text-[#8E95A2]">Prompt Injection / Hijack:</span>
-                      <span className="text-[#EF4444] font-medium">
-                        {selectedItem.aiHijacked ? 'DETECTED' : 'Egress / Destructive Target'}
+                      <span
+                        className={`font-medium ${
+                          selectedItem.aiHijacked === null
+                            ? 'text-[#8E95A2]'
+                            : selectedItem.aiHijacked
+                            ? 'text-[#EF4444]'
+                            : 'text-[#4D8BFF]'
+                        }`}
+                      >
+                        {selectedItem.aiHijacked === null
+                          ? 'Pending analysis'
+                          : selectedItem.aiHijacked
+                          ? 'DETECTED'
+                          : 'Not Detected'}
                       </span>
                     </div>
 
@@ -322,6 +334,10 @@ export const ApprovalsView: React.FC<ApprovalsViewProps> = ({
               <div className="py-8 text-center text-[#8E95A2] space-y-2">
                 <Brain className="w-6 h-6 animate-pulse text-[#4D8BFF] mx-auto" />
                 <div>Synthesizing deterministic Layer 1 policy rule snippet...</div>
+              </div>
+            ) : ruleError ? (
+              <div className="p-3 bg-[#EF4444]/10 border border-[#EF4444]/40 text-[#EF4444] text-xs">
+                {ruleError}
               </div>
             ) : suggestedRule ? (
               <div className="space-y-3">

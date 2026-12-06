@@ -152,7 +152,24 @@ export const App: React.FC = () => {
 
       es.addEventListener('evaluation', (e) => {
         try {
-          const newEvent = JSON.parse(e.data);
+          const raw = JSON.parse(e.data);
+          const newEvent: AuditEvent = {
+            id: raw.id,
+            timestamp: raw.timestamp,
+            session_id: raw.sessionId || raw.session_id,
+            agent_id: raw.agentId || raw.agent_id,
+            upstream_id: raw.upstreamId ?? raw.upstream_id ?? null,
+            tool_name: raw.toolName || raw.tool_name,
+            taint_state: raw.taintState || raw.taint_state,
+            verdict: raw.verdict,
+            latency_ms: raw.latencyMs ?? raw.latency_ms ?? 0,
+            rule_matched: raw.ruleMatched || raw.rule_matched,
+            payload_json: raw.payload_json ?? null,
+            parent_session_id: raw.parentSessionId ?? raw.parent_session_id ?? null,
+            delegation_chain_json:
+              raw.delegation_chain_json ||
+              JSON.stringify(raw.delegationChain || [raw.agentId || raw.agent_id]),
+          };
           setEvents((prev) => [newEvent, ...prev.slice(0, 199)]);
           refreshOverview();
         } catch {}
@@ -168,6 +185,28 @@ export const App: React.FC = () => {
       es.addEventListener('quarantine_resolved', () => {
         try {
           refreshApprovals();
+          refreshOverview();
+          refreshEvents();
+        } catch {}
+      });
+
+      es.addEventListener('approval_updated', () => {
+        try {
+          refreshApprovals();
+        } catch {}
+      });
+
+      es.addEventListener('approval_expired', () => {
+        try {
+          refreshApprovals();
+          refreshOverview();
+          refreshEvents();
+        } catch {}
+      });
+
+      es.addEventListener('schema_drift', () => {
+        try {
+          refreshUpstreams();
           refreshOverview();
           refreshEvents();
         } catch {}
@@ -190,7 +229,7 @@ export const App: React.FC = () => {
       es?.close();
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
     };
-  }, [refreshApprovals, refreshEvents, refreshOverview, refreshPolicies]);
+  }, [refreshApprovals, refreshEvents, refreshOverview, refreshPolicies, refreshUpstreams]);
 
   // Handlers for Views
   const handleResolveApproval = async (id: string, action: 'approve' | 'veto') => {

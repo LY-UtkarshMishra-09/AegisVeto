@@ -7,7 +7,15 @@ import fs from 'node:fs';
 import yaml from 'js-yaml';
 import { z } from 'zod';
 
-import { initKeys, issueToken, verifyToken, getKeyFingerprint, TokenRequestSchema } from './auth/tokens.js';
+import { initKeys } from './auth/tokens.js';
+import {
+  generateAgentKeyPair,
+  mintAgentToken,
+  mintDelegatedToken,
+  verifyAgentToken,
+} from './security/auth.js';
+import { suggestPolicyPatch } from './agents/auditor.js';
+import { runSecurityPostureProbe, getProbeRuns } from './agents/probeAgent.js';
 import {
   getDb,
   findRepoRoot,
@@ -23,13 +31,13 @@ import {
   evaluateDeterministic,
   getActivePolicy,
   loadActivePolicy,
+  PolicySchema,
   EvaluateRequest,
   EvaluateResponse,
   setEvaluationListener,
 } from './engine/evaluate.js';
 import { approvePin } from './security/schemaPinning.js';
 import { httpMcpGateway } from './mcp/httpGateway.js';
-import { suggestPolicyRule } from './ai/patcher.js';
 import { dispatchAlert } from './alerts/webhook.js';
 import { serveStatic } from '@hono/node-server/serve-static';
 
@@ -42,9 +50,16 @@ app.route('/v1/mcp', httpMcpGateway);
 app.use(
   '*',
   cors({
-    origin: ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000'],
+    origin: [
+      'http://localhost:5000',
+      'http://127.0.0.1:5000',
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+      'http://localhost:3000',
+    ],
     allowMethods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization'],
+    allowHeaders: ['Content-Type', 'Authorization', 'MCP-Session-Id', 'Accept'],
+    exposeHeaders: ['MCP-Session-Id'],
   })
 );
 
@@ -97,6 +112,19 @@ export function sweepExpiredApprovals(): void {
           INSERT INTO audit_events (id, timestamp, session_id, agent_id, upstream_id, tool_name, taint_state, verdict, latency_ms, rule_matched, payload_json)
           VALUES (?, ?, ?, ?, NULL, ?, 'CLEAN', 'DENY', 0.0, 'SLA_TIMEOUT_EXPIRED', ?)
         `).run(evalId, now, `sess_quar_${item.id}`, item.agent_id, item.tool_name, item.payload_json);
+
+        broadcastSSE('audit_event', {
+          id: evalId,
+          timestamp: now,
+          sessionId: `sess_quar_${item.id}`,
+          agentId: item.agent_id,
+          toolName: item.tool_name,
+          verdict: 'DENY',
+          allowed: false,
+          latencyMs: 0,
+          ruleMatched: 'SLA_TIMEOUT_EXPIRED',
+          taintState: 'CLEAN',
+        });
       }
     }
   } catch (err) {
@@ -125,19 +153,12 @@ app.get('/v1/overview', (c) => {
   const shadowDeniedRow = db.prepare("SELECT COUNT(*) as c FROM audit_events WHERE verdict = 'SHADOW_DENY' AND timestamp >= ?").get(oneDayAgo) as { c: number };
   const vetoedRow = db.prepare("SELECT COUNT(*) as c FROM quarantine_items WHERE status = 'vetoed' AND created_at >= ?").get(oneDayAgo) as { c: number };
 
-  // Calculate p95 latency
+  // Calculate p95 latency (last 24h; 0 when empty)
   const latencies = db.prepare('SELECT latency_ms FROM audit_events WHERE timestamp >= ? ORDER BY latency_ms ASC').all(oneDayAgo) as { latency_ms: number }[];
   let p95LatencyMs = 0;
   if (latencies.length > 0) {
     const idx = Math.min(Math.floor(latencies.length * 0.95), latencies.length - 1);
     p95LatencyMs = Number(latencies[idx].latency_ms.toFixed(2));
-  } else {
-    // Check all-time fallback
-    const allLats = db.prepare('SELECT latency_ms FROM audit_events ORDER BY latency_ms ASC LIMIT 500').all() as { latency_ms: number }[];
-    if (allLats.length > 0) {
-      const idx = Math.min(Math.floor(allLats.length * 0.95), allLats.length - 1);
-      p95LatencyMs = Number(allLats[idx].latency_ms.toFixed(2));
-    }
   }
 
   // Active agents count
@@ -162,6 +183,7 @@ app.get('/v1/overview', (c) => {
   `).all();
 
   return c.json({
+    totalCalls: totalRow.c,
     total: totalRow.c,
     allowed: allowedRow.c,
     quarantined: quarantinedRow.c,
@@ -169,6 +191,7 @@ app.get('/v1/overview', (c) => {
     shadowDenied: shadowDeniedRow.c,
     p95LatencyMs,
     activeAgents: agentsRow.c,
+    pendingApprovals: pendingQuarRow.c,
     activeIncidents,
     recentBlocked,
   });
@@ -212,6 +235,14 @@ app.get('/v1/events', (c) => {
   return c.json(rows);
 });
 
+app.post('/v1/events', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  if (body?.event && body?.data) {
+    broadcastSSE(String(body.event), body.data);
+  }
+  return c.json({ ok: true });
+});
+
 app.get('/v1/events/stream', (c) => {
   return streamSSE(c, async (stream) => {
     const client: SSEClient = {
@@ -253,15 +284,33 @@ app.post('/v1/evaluate', async (c) => {
 
   let agentId = body.agentId;
   let sessionId = body.sessionId;
+  let parentSessionId = body.parentSessionId;
+  let delegationChain = body.delegationChain;
 
-  // If Ed25519 token passed, verify it
+  // If Ed25519 token passed, verify it against agent public key
   if (token) {
     try {
-      const payload = await verifyToken(token);
+      const payload = await verifyAgentToken(token);
       agentId = payload.agent_id;
       sessionId = payload.session_id || sessionId;
+      parentSessionId = payload.parentSessionId || parentSessionId;
+      delegationChain = payload.delegationChain || delegationChain;
 
-      // Check scope
+      if (body.upstreamId && !payload.allowedUpstreams.includes('*') && !payload.allowedUpstreams.includes(body.upstreamId)) {
+        return c.json(
+          {
+            verdict: 'DENY',
+            allowed: false,
+            latencyMs: 0.1,
+            ruleMatched: 'JWT_UPSTREAM_SCOPE_VIOLATION',
+            reason: `Upstream '${body.upstreamId}' not in token allowedUpstreams`,
+            taintState: 'CLEAN',
+          },
+          403
+        );
+      }
+
+      // Check tool scope
       if (!payload.allowed_scopes.includes('*') && !payload.allowed_scopes.includes(toolName)) {
         return c.json(
           {
@@ -294,6 +343,8 @@ app.post('/v1/evaluate', async (c) => {
     token,
     agentId,
     sessionId,
+    parentSessionId,
+    delegationChain,
     upstreamId: body.upstreamId,
     toolName,
     args: body.args || {},
@@ -305,10 +356,12 @@ app.post('/v1/evaluate', async (c) => {
 
   // Broadcast live evaluation if not dryRun
   if (!body.dryRun) {
-    broadcastSSE('evaluation', {
+    const sseAuditPayload = {
       id: response.id,
       timestamp: response.trace.timestamp,
       sessionId: response.trace.sessionId,
+      parentSessionId: response.trace.parentSessionId,
+      delegationChain: response.trace.delegationChain,
       agentId: response.trace.agentId,
       toolName: response.trace.toolName,
       verdict: response.verdict,
@@ -317,16 +370,21 @@ app.post('/v1/evaluate', async (c) => {
       latencyMs: response.latencyMs,
       ruleMatched: response.ruleMatched,
       taintState: response.taintState,
-    });
+    };
+
+    broadcastSSE('audit_event', sseAuditPayload);
+    broadcastSSE('evaluation', sseAuditPayload);
 
     if (response.verdict === 'QUARANTINE') {
-      broadcastSSE('quarantine', {
+      const quarPayload = {
         id: response.quarantineId,
         eventId: response.id,
         agentId: response.trace.agentId,
         toolName: response.trace.toolName,
         args: body.args || {},
-      });
+      };
+      broadcastSSE('approval_created', quarPayload);
+      broadcastSSE('quarantine', quarPayload);
     }
   }
 
@@ -340,7 +398,7 @@ app.get('/v1/agents', (c) => {
   const db = getDb();
   const rows = db.prepare('SELECT * FROM agents ORDER BY created_at DESC').all() as AgentRecord[];
   return c.json(
-    rows.map((r) => ({
+    rows.map(({ private_key_pem: _priv, ...r }) => ({
       ...r,
       allowed_upstreams: JSON.parse(r.allowed_upstreams_json),
     }))
@@ -355,12 +413,13 @@ app.post('/v1/agents', async (c) => {
   const allowedUpstreams = Array.isArray(body.allowedUpstreams) ? body.allowedUpstreams : ['*'];
   const status = body.status === 'revoked' ? 'revoked' : 'active';
   const now = new Date().toISOString();
+  const { publicKeyPem, privateKeyPem, keyFingerprint } = generateAgentKeyPair();
 
   const db = getDb();
   db.prepare(`
-    INSERT INTO agents (id, name, mode, allowed_upstreams_json, key_fingerprint, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, name, mode, JSON.stringify(allowedUpstreams), getKeyFingerprint(), status, now);
+    INSERT INTO agents (id, name, mode, allowed_upstreams_json, public_key_pem, private_key_pem, key_fingerprint, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, name, mode, JSON.stringify(allowedUpstreams), publicKeyPem, privateKeyPem, keyFingerprint, status, now);
 
   return c.json(
     {
@@ -368,6 +427,8 @@ app.post('/v1/agents', async (c) => {
       name,
       mode,
       allowed_upstreams: allowedUpstreams,
+      public_key_pem: publicKeyPem,
+      key_fingerprint: keyFingerprint,
       status,
       created_at: now,
     },
@@ -397,8 +458,9 @@ app.patch('/v1/agents/:id', async (c) => {
   `).run(newName, newMode, newStatus, newUpstreams, id);
 
   const updated = db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as AgentRecord;
+  const { private_key_pem: _priv, ...safeAgent } = updated;
   return c.json({
-    ...updated,
+    ...safeAgent,
     allowed_upstreams: JSON.parse(updated.allowed_upstreams_json),
   });
 });
@@ -412,19 +474,47 @@ app.post('/v1/agents/:id/tokens', async (c) => {
   if (!agent) {
     return c.json({ error: `Agent '${id}' not found` }, 404);
   }
+  if (agent.status === 'revoked') {
+    return c.json({ error: `Agent '${id}' is revoked` }, 403);
+  }
 
-  const tokenData = await issueToken({
-    agent_id: id,
-    session_id: body.sessionId,
-    allowed_scopes: Array.isArray(body.allowedScopes) ? body.allowedScopes : ['*'],
-    max_calls: Number(body.maxCalls) || 100,
-    ttl_sec: Number(body.ttlSec) || 900,
+  const tokenData = await mintAgentToken(id, {
+    sessionId: body.sessionId,
+    allowedUpstreams: Array.isArray(body.allowedUpstreams) ? body.allowedUpstreams : undefined,
+    allowedScopes: Array.isArray(body.allowedScopes) ? body.allowedScopes : ['*'],
+    maxCalls: Number(body.maxCalls) || 100,
+    ttlSec: Number(body.ttlSec) || 3600,
+    expiresIn: body.expiresIn,
   });
 
-  // Update agent key fingerprint
-  db.prepare('UPDATE agents SET key_fingerprint = ? WHERE id = ?').run(tokenData.key_fingerprint, id);
-
   return c.json(tokenData, 201);
+});
+
+app.post('/v1/agents/:id/delegate', async (c) => {
+  const { id: parentAgentId } = c.req.param();
+  const body = await c.req.json().catch(() => ({}));
+  const targetAgentId = body.targetAgentId;
+  const parentSessionId = body.parentSessionId;
+
+  if (!targetAgentId || !parentSessionId) {
+    return c.json({ error: 'targetAgentId and parentSessionId are required' }, 400);
+  }
+
+  try {
+    const delegated = await mintDelegatedToken({
+      parentAgentId,
+      targetAgentId,
+      parentSessionId,
+      requestedUpstreams: Array.isArray(body.requestedUpstreams) ? body.requestedUpstreams : undefined,
+      ttlSeconds: body.ttlSeconds !== undefined ? Number(body.ttlSeconds) : undefined,
+    });
+
+    return c.json(delegated, 201);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const status = msg.includes('not found') ? 404 : 403;
+    return c.json({ error: msg }, status);
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────
@@ -532,15 +622,15 @@ app.put('/v1/policies/active', async (c) => {
     return c.json({ error: 'yamlContent string is required' }, 400);
   }
 
-  // Validate with js-yaml and schema
-  let parsed: unknown;
+  // Validate with js-yaml and PolicySchema
   try {
-    parsed = yaml.load(yamlContent);
+    const parsed = yaml.load(yamlContent);
     if (!parsed || typeof parsed !== 'object') {
       throw new Error('YAML must evaluate to a valid object');
     }
+    PolicySchema.parse(parsed);
   } catch (err) {
-    return c.json({ error: 'Invalid YAML format', details: err instanceof Error ? err.message : String(err) }, 400);
+    return c.json({ error: 'Invalid policy YAML/schema', details: err instanceof Error ? err.message : String(err) }, 400);
   }
 
   const db = getDb();
@@ -617,13 +707,29 @@ app.post('/v1/policies/suggest', async (c) => {
     return c.json({ error: 'toolName is required' }, 400);
   }
 
-  const suggestion = await suggestPolicyRule({
+  const suggestion = await suggestPolicyPatch({
     toolName,
     args: body.args || {},
     reason: body.reason,
+    currentPolicyYaml: body.currentPolicyYaml || getActivePolicy().raw,
   });
 
   return c.json(suggestion);
+});
+
+app.post('/v1/policies/probe', async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const result = await runSecurityPostureProbe({
+    provider: body.provider,
+    customTargetTools: Array.isArray(body.customTargetTools) ? body.customTargetTools : undefined,
+  });
+
+  return c.json(result, 201);
+});
+
+app.get('/v1/policies/probes', (c) => {
+  const limit = Math.min(Number(c.req.query('limit')) || 20, 50);
+  return c.json(getProbeRuns(limit));
 });
 
 // ─────────────────────────────────────────────────────────────────
@@ -697,13 +803,15 @@ app.post('/v1/approvals/:id/resolve', async (c) => {
     item.payload_json
   );
 
-  broadcastSSE('quarantine_resolved', {
+  const resolutionPayload = {
     id,
     action,
     status: newStatus,
     verdict: finalVerdict,
     timestamp: now,
-  });
+  };
+  broadcastSSE('approval_resolved', resolutionPayload);
+  broadcastSSE('quarantine_resolved', resolutionPayload);
 
   return c.json({
     status: 'resolved',

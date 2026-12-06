@@ -1,5 +1,19 @@
 import { startServer } from '../core/src/index.js';
-import { getDb } from '../core/src/db/schema.js';
+import { getDb, closeDb } from '../core/src/db/schema.js';
+import path from 'node:path';
+import fs from 'node:fs';
+
+const testDbPath = path.resolve(process.cwd(), 'aegisveto_test_verify.db');
+process.env.AEGIS_DB_PATH = testDbPath;
+
+function cleanupTestDb() {
+  closeDb();
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.unlinkSync(`${testDbPath}${suffix}`);
+    } catch {}
+  }
+}
 
 const PORT = 3055;
 const BASE_URL = `http://localhost:${PORT}`;
@@ -255,16 +269,18 @@ async function runVerification() {
     console.log('\n=====================================================');
     console.log('  ✓ ALL 6/6 END-TO-END VERIFICATION PASSES COMPLETED  ');
     console.log('=====================================================\n');
-
-    server.close();
-    process.exit(0);
-  } catch (err) {
-    console.error('\n❌ E2E VERIFICATION FAILED:', err);
+  } finally {
     try {
       server.close();
     } catch {}
-    process.exit(1);
+    cleanupTestDb();
   }
 }
 
-runVerification();
+runVerification()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('\n❌ E2E VERIFICATION FAILED:', err);
+    cleanupTestDb();
+    process.exit(1);
+  });

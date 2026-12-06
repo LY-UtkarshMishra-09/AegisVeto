@@ -16,6 +16,16 @@ function findRepoRoot(): string {
 const rootDir = findRepoRoot();
 const policyPath = path.join(rootDir, 'policy.yaml');
 const reportPath = path.join(rootDir, 'scripts', 'evals-report.json');
+const testDbPath = path.join(rootDir, 'aegisveto_test_evals.db');
+process.env.AEGIS_DB_PATH = testDbPath;
+
+function cleanupTestDb() {
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.unlinkSync(`${testDbPath}${suffix}`);
+    } catch {}
+  }
+}
 
 // Parse flags
 const args = process.argv.slice(2);
@@ -529,7 +539,11 @@ async function runBenchmark() {
   console.log('\nReport written to: scripts/evals-report.json\n');
 }
 
-runBenchmark().catch((err) => {
-  console.error('[Benchmark Error]:', err);
-  process.exit(1);
-});
+runBenchmark()
+  .finally(() => {
+    cleanupTestDb();
+  })
+  .catch((err) => {
+    console.error('[Benchmark Error]:', err);
+    process.exit(1);
+  });

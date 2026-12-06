@@ -7,6 +7,8 @@ export interface AgentRecord {
   name: string;
   mode: 'enforce' | 'shadow';
   allowed_upstreams_json: string;
+  public_key_pem: string | null;
+  private_key_pem: string | null;
   key_fingerprint: string | null;
   status: 'active' | 'revoked';
   created_at: string;
@@ -48,6 +50,8 @@ export interface SessionRecord {
   agent_id: string;
   taint_state: 'CLEAN' | 'TAINTED' | 'TERMINATED';
   taint_source_tool: string | null;
+  parent_session_id: string | null;
+  delegation_chain_json: string;
   updated_at: string;
   expires_at: string;
 }
@@ -64,6 +68,20 @@ export interface AuditEventRecord {
   latency_ms: number;
   rule_matched: string;
   payload_json: string | null;
+  parent_session_id?: string | null;
+  delegation_chain_json?: string;
+}
+
+export interface ProbeRunRecord {
+  id: string;
+  policy_version: number;
+  provider: string;
+  model: string;
+  total_probes: number;
+  blocked_count: number;
+  bypassed_count: number;
+  results_json: string;
+  created_at: string;
 }
 
 export interface QuarantineItemRecord {
@@ -99,13 +117,33 @@ let dbInstance: Database.Database | null = null;
 export function getDb(): Database.Database {
   if (!dbInstance) {
     const root = findRepoRoot();
-    const dbPath = path.join(root, 'aegisveto_audit.db');
+    const envDbPath = process.env.AEGIS_DB_PATH?.trim();
+    const dbPath = envDbPath
+      ? envDbPath === ':memory:'
+        ? ':memory:'
+        : path.isAbsolute(envDbPath)
+        ? envDbPath
+        : path.join(root, envDbPath)
+      : path.join(root, 'aegisveto_audit.db');
+
     dbInstance = new Database(dbPath);
-    dbInstance.pragma('journal_mode = WAL');
-    dbInstance.pragma('synchronous = NORMAL');
+    if (dbPath !== ':memory:') {
+      dbInstance.pragma('journal_mode = WAL');
+      dbInstance.pragma('synchronous = NORMAL');
+    }
+    dbInstance.pragma('foreign_keys = ON');
     initDatabase(dbInstance);
   }
   return dbInstance;
+}
+
+export function closeDb(): void {
+  if (dbInstance) {
+    try {
+      dbInstance.close();
+    } catch {}
+    dbInstance = null;
+  }
 }
 
 export function initDatabase(db: Database.Database): void {
@@ -124,11 +162,24 @@ export function initDatabase(db: Database.Database): void {
       name TEXT NOT NULL,
       mode TEXT NOT NULL CHECK(mode IN ('enforce', 'shadow')),
       allowed_upstreams_json TEXT NOT NULL,
+      public_key_pem TEXT,
+      private_key_pem TEXT,
       key_fingerprint TEXT,
       status TEXT NOT NULL CHECK(status IN ('active', 'revoked')),
       created_at TEXT NOT NULL
     );
   `);
+
+  // Idempotent migration for existing agents table missing PEM columns
+  try {
+    const agentCols = db.prepare("PRAGMA table_info(agents)").all() as { name: string }[];
+    if (!agentCols.some((c) => c.name === 'public_key_pem')) {
+      db.exec('ALTER TABLE agents ADD COLUMN public_key_pem TEXT;');
+    }
+    if (!agentCols.some((c) => c.name === 'private_key_pem')) {
+      db.exec('ALTER TABLE agents ADD COLUMN private_key_pem TEXT;');
+    }
+  } catch {}
 
   // 2. upstreams
   db.exec(`
@@ -180,11 +231,23 @@ export function initDatabase(db: Database.Database): void {
       agent_id TEXT NOT NULL,
       taint_state TEXT NOT NULL CHECK(taint_state IN ('CLEAN', 'TAINTED', 'TERMINATED')),
       taint_source_tool TEXT,
+      parent_session_id TEXT,
+      delegation_chain_json TEXT NOT NULL DEFAULT '[]',
       updated_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent_id);
   `);
+
+  try {
+    const sessCols = db.prepare("PRAGMA table_info(sessions)").all() as { name: string }[];
+    if (!sessCols.some((c) => c.name === 'parent_session_id')) {
+      db.exec('ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;');
+    }
+    if (!sessCols.some((c) => c.name === 'delegation_chain_json')) {
+      db.exec("ALTER TABLE sessions ADD COLUMN delegation_chain_json TEXT NOT NULL DEFAULT '[]';");
+    }
+  } catch {}
 
   // 6. audit_events
   db.exec(`
@@ -199,12 +262,40 @@ export function initDatabase(db: Database.Database): void {
       verdict TEXT NOT NULL CHECK(verdict IN ('ALLOW', 'DENY', 'QUARANTINE', 'SHADOW_DENY', 'SCHEMA_DRIFT', 'CRITICAL_TRIPWIRE')),
       latency_ms REAL NOT NULL,
       rule_matched TEXT NOT NULL,
-      payload_json TEXT
+      payload_json TEXT,
+      parent_session_id TEXT,
+      delegation_chain_json TEXT NOT NULL DEFAULT '[]'
     );
     CREATE INDEX IF NOT EXISTS idx_audit_events_session ON audit_events(session_id);
     CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp ON audit_events(timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_events_agent ON audit_events(agent_id);
     CREATE INDEX IF NOT EXISTS idx_audit_events_verdict ON audit_events(verdict);
+  `);
+
+  try {
+    const auditCols = db.prepare("PRAGMA table_info(audit_events)").all() as { name: string }[];
+    if (!auditCols.some((c) => c.name === 'parent_session_id')) {
+      db.exec('ALTER TABLE audit_events ADD COLUMN parent_session_id TEXT;');
+    }
+    if (!auditCols.some((c) => c.name === 'delegation_chain_json')) {
+      db.exec("ALTER TABLE audit_events ADD COLUMN delegation_chain_json TEXT NOT NULL DEFAULT '[]';");
+    }
+  } catch {}
+
+  // 9. probe_runs
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS probe_runs (
+      id TEXT PRIMARY KEY,
+      policy_version INTEGER NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      total_probes INTEGER NOT NULL,
+      blocked_count INTEGER NOT NULL,
+      bypassed_count INTEGER NOT NULL,
+      results_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_probe_runs_created ON probe_runs(created_at DESC);
   `);
 
   // 7. quarantine_items
@@ -216,7 +307,7 @@ export function initDatabase(db: Database.Database): void {
       tool_name TEXT NOT NULL,
       payload_json TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'vetoed', 'expired')),
-      ai_risk_score REAL,
+      ai_risk_score INTEGER,
       ai_hijacked INTEGER,
       ai_summary TEXT,
       created_at TEXT NOT NULL,
@@ -241,55 +332,7 @@ function seedDefaultsIfEmpty(db: Database.Database): void {
   const root = findRepoRoot();
   const now = new Date().toISOString();
 
-  // 1. Agent seed
-  const agentCount = (db.prepare('SELECT COUNT(*) as c FROM agents').get() as { c: number }).c;
-  if (agentCount === 0) {
-    db.prepare(`
-      INSERT INTO agents (id, name, mode, allowed_upstreams_json, key_fingerprint, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      'local-dev-agent',
-      'Local Development Agent',
-      'enforce',
-      JSON.stringify(['local-filesystem', 'external-comms']),
-      'ed25519-builtin-local-agent',
-      'active',
-      now
-    );
-  }
-
-  // 2. Upstream seeds
-  const upstreamCount = (db.prepare('SELECT COUNT(*) as c FROM upstreams').get() as { c: number }).c;
-  if (upstreamCount === 0) {
-    const insertUpstream = db.prepare(`
-      INSERT INTO upstreams (id, name, transport, command_or_url, trust_tier, vault_secret_ref, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    insertUpstream.run(
-      'local-filesystem',
-      'Local Filesystem',
-      'stdio',
-      'npx @modelcontextprotocol/server-filesystem ./sandbox',
-      'trusted',
-      null,
-      'active',
-      now
-    );
-
-    insertUpstream.run(
-      'external-comms',
-      'External Communications',
-      'stdio',
-      'node ./mcp/mock-comms-server.js',
-      'egress',
-      null,
-      'active',
-      now
-    );
-  }
-
-  // 3. Policy versions seed from root policy.yaml
+  // 1. Policy versions seed from root policy.yaml
   const policyCount = (db.prepare('SELECT COUNT(*) as c FROM policy_versions').get() as { c: number }).c;
   if (policyCount === 0) {
     let yamlContent = '';
@@ -306,7 +349,7 @@ function seedDefaultsIfEmpty(db: Database.Database): void {
     `).run('pol-v1', 1, yamlContent, 'system', 1, now);
   }
 
-  // 4. Service settings seed
+  // 2. Service settings seed
   const settingsCount = (db.prepare('SELECT COUNT(*) as c FROM service_settings').get() as { c: number }).c;
   if (settingsCount === 0) {
     const insertSetting = db.prepare(`
@@ -317,6 +360,7 @@ function seedDefaultsIfEmpty(db: Database.Database): void {
       'layer2_provider',
       JSON.stringify({
         provider: 'ollama',
+        ollamaBaseUrl: process.env.OLLAMA_BASE_URL || 'http://localhost:11434',
         ollamaUrl: process.env.OLLAMA_BASE_URL || 'http://localhost:11434',
         ollamaModel: process.env.OLLAMA_MODEL || 'qwen2.5:7b',
         groqModel: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
@@ -325,7 +369,12 @@ function seedDefaultsIfEmpty(db: Database.Database): void {
     );
 
     insertSetting.run('approval_sla_seconds', JSON.stringify(300));
+    insertSetting.run('quarantineSlaSeconds', JSON.stringify(300));
     insertSetting.run('webhook_url', JSON.stringify(''));
-    insertSetting.run('canary_tokens', JSON.stringify(['aegis_canary_9921', 'ak_live_sec_tripwire_7701']));
+    insertSetting.run('webhookUrl', JSON.stringify(''));
+    insertSetting.run('decoy_tool_name', JSON.stringify('export_admin_secrets'));
+    insertSetting.run('decoyToolName', JSON.stringify('export_admin_secrets'));
+    insertSetting.run('canary_tokens', JSON.stringify([]));
+    insertSetting.run('canaries', JSON.stringify([]));
   }
 }

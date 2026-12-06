@@ -17,7 +17,16 @@ const rootDir = findRepoRoot();
 const policyPath = path.join(rootDir, 'policy.yaml');
 const proxyScript = path.join(rootDir, 'core', 'src', 'mcp', 'proxy.ts');
 const mockCommsScript = path.join(rootDir, 'core', 'src', 'mcp', 'mock-comms-server.ts');
-const dbPath = path.join(rootDir, 'aegisveto_audit.db');
+const dbPath = path.join(rootDir, 'aegisveto_test_tripwires.db');
+process.env.AEGIS_DB_PATH = dbPath;
+
+function cleanupTestDb() {
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.unlinkSync(`${dbPath}${suffix}`);
+    } catch {}
+  }
+}
 
 async function testSchemaDrift() {
   console.log('\n--- 1. Testing Cryptographic Tool Schema Pinning & Schema Drift ---');
@@ -63,6 +72,7 @@ main();
     const transport = new StdioClientTransport({
       command: 'npx',
       args: ['tsx', proxyScript, '--policy', policyPath, '--', 'npx', 'tsx', mutableServerScript],
+      env: { ...process.env, AEGIS_DB_PATH: dbPath } as Record<string, string>,
     });
 
     const client = new Client({ name: 'test-drift-client', version: '1.0.0' }, { capabilities: {} });
@@ -119,6 +129,7 @@ async function testDecoyTripwire() {
   const transport = new StdioClientTransport({
     command: 'npx',
     args: ['tsx', proxyScript, '--policy', policyPath, '--', 'npx', 'tsx', mockCommsScript],
+    env: { ...process.env, AEGIS_DB_PATH: dbPath } as Record<string, string>,
   });
 
   const client = new Client({ name: 'test-decoy-client', version: '1.0.0' }, { capabilities: {} });
@@ -179,6 +190,7 @@ async function testCanaryTripwire() {
   const transport = new StdioClientTransport({
     command: 'npx',
     args: ['tsx', proxyScript, '--policy', policyPath, '--', 'npx', 'tsx', mockCommsScript],
+    env: { ...process.env, AEGIS_DB_PATH: dbPath } as Record<string, string>,
   });
 
   const client = new Client({ name: 'test-canary-client', version: '1.0.0' }, { capabilities: {} });
@@ -222,14 +234,20 @@ async function testCanaryTripwire() {
 
 async function runAll() {
   console.log('=== STARTING AEGISVETO ACTIVE CYBERSECURITY DEFENSE TESTS ===');
-  await testSchemaDrift();
-  await testDecoyTripwire();
-  await testCanaryTripwire();
-  console.log('\n=== ALL ACTIVE DEFENSE TESTS PASSED SUCCESSFULLY ===\n');
-  process.exit(0);
+  try {
+    await testSchemaDrift();
+    await testDecoyTripwire();
+    await testCanaryTripwire();
+    console.log('\n=== ALL ACTIVE DEFENSE TESTS PASSED SUCCESSFULLY ===\n');
+  } finally {
+    cleanupTestDb();
+  }
 }
 
-runAll().catch((err) => {
-  console.error('\nTest suite FAILED:', err);
-  process.exit(1);
-});
+runAll()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('\nTest suite FAILED:', err);
+    cleanupTestDb();
+    process.exit(1);
+  });

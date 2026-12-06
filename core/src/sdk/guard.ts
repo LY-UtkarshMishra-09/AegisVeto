@@ -1,6 +1,31 @@
+export class AegisVetoError extends Error {
+  public readonly verdict: string;
+  public readonly ruleMatched: string;
+  public readonly quarantineId?: string;
+
+  constructor(
+    verdict: string,
+    ruleMatched: string,
+    quarantineId?: string,
+    reason?: string
+  ) {
+    super(
+      reason ||
+        `[AegisVeto ${verdict}] Execution blocked by rule ${ruleMatched}${
+          quarantineId ? ` (quarantineId: ${quarantineId})` : ''
+        }`
+    );
+    this.name = 'AegisVetoError';
+    this.verdict = verdict;
+    this.ruleMatched = ruleMatched;
+    this.quarantineId = quarantineId;
+  }
+}
+
 export interface AegisGuardConfig {
-  baseUrl?: string;
+  baseUrl: string;
   agentToken?: string;
+  defaultUpstreamId?: string;
   agentId?: string;
 }
 
@@ -8,6 +33,7 @@ export interface GuardExecutionResult<T> {
   allowed: boolean;
   verdict: string;
   ruleMatched?: string;
+  quarantineId?: string;
   latencyMs?: number;
   result?: T;
   reason?: string;
@@ -15,21 +41,22 @@ export interface GuardExecutionResult<T> {
 }
 
 /**
- * Lightweight In-Process SDK Guard for native AI agent code (Groq/Ollama/OpenAI)
- * Intercepts tool calls deterministically via AegisVeto Control Plane before dispatching.
+ * In-Process TypeScript SDK Guard for host AI agents.
+ * Routes tool calls through POST /v1/evaluate before running local executors.
  */
-export function createAegisGuard(config: AegisGuardConfig = {}) {
+export function createAegisGuard(config: AegisGuardConfig) {
   const baseUrl = (config.baseUrl || 'http://localhost:3000').replace(/\/$/, '');
   const agentToken = config.agentToken;
-  const agentId = config.agentId || 'local-dev-agent';
+  const defaultUpstreamId = config.defaultUpstreamId;
+  const agentId = config.agentId;
 
   return {
-    async guardToolCall<T>(
+    async guardToolCall<TArgs extends Record<string, unknown>, TResult>(
       sessionId: string,
       toolName: string,
-      args: Record<string, unknown> = {},
-      executor: () => Promise<T>
-    ): Promise<GuardExecutionResult<T>> {
+      args: TArgs,
+      executor: (args: TArgs) => Promise<TResult>
+    ): Promise<GuardExecutionResult<TResult>> {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
@@ -42,6 +69,7 @@ export function createAegisGuard(config: AegisGuardConfig = {}) {
         verdict: string;
         shadow?: boolean;
         ruleMatched?: string;
+        quarantineId?: string;
         latencyMs?: number;
         reason?: string;
       };
@@ -51,8 +79,9 @@ export function createAegisGuard(config: AegisGuardConfig = {}) {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            token: agentToken,
-            agentId,
+            ...(agentToken ? { token: agentToken } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(defaultUpstreamId ? { upstreamId: defaultUpstreamId } : {}),
             sessionId,
             toolName,
             args,
@@ -61,52 +90,45 @@ export function createAegisGuard(config: AegisGuardConfig = {}) {
 
         if (!response.ok) {
           const errBody = (await response.json().catch(() => ({}))) as any;
-          return {
-            allowed: false,
-            verdict: errBody.verdict || 'DENY',
-            ruleMatched: errBody.ruleMatched || 'EVALUATION_REJECTED',
-            reason: errBody.reason || `Gateway returned HTTP ${response.status}`,
-          };
+          throw new AegisVetoError(
+            errBody.verdict || 'DENY',
+            errBody.ruleMatched || 'EVALUATION_REJECTED',
+            errBody.quarantineId,
+            errBody.reason || `Gateway returned HTTP ${response.status}`
+          );
         }
 
-        evalData = (await response.json()) as {
-          allowed: boolean;
-          verdict: string;
-          shadow?: boolean;
-          ruleMatched?: string;
-          latencyMs?: number;
-          reason?: string;
-        };
-      } catch (networkErr) {
-        // Fail closed if gateway is unreachable
-        return {
-          allowed: false,
-          verdict: 'DENY',
-          ruleMatched: 'GATEWAY_UNREACHABLE_FAIL_CLOSED',
-          reason: `AegisVeto gateway unreachable: ${networkErr instanceof Error ? networkErr.message : String(networkErr)}`,
-        };
+        evalData = (await response.json()) as any;
+      } catch (err) {
+        if (err instanceof AegisVetoError) {
+          throw err;
+        }
+        throw new AegisVetoError(
+          'DENY',
+          'GATEWAY_UNREACHABLE_FAIL_CLOSED',
+          undefined,
+          `AegisVeto gateway unreachable: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
 
-      // If allowed (including allowed under shadow mode)
-      if (evalData.allowed) {
-        const result = await executor();
-        return {
-          allowed: true,
-          verdict: evalData.verdict,
-          ruleMatched: evalData.ruleMatched,
-          latencyMs: evalData.latencyMs,
-          shadow: evalData.shadow,
-          result,
-        };
+      if (!evalData.allowed) {
+        throw new AegisVetoError(
+          evalData.verdict,
+          evalData.ruleMatched || 'POLICY_DENY',
+          evalData.quarantineId,
+          evalData.reason
+        );
       }
 
-      // Blocked by policy gate
+      const result = await executor(args);
       return {
-        allowed: false,
+        allowed: true,
         verdict: evalData.verdict,
         ruleMatched: evalData.ruleMatched,
+        quarantineId: evalData.quarantineId,
         latencyMs: evalData.latencyMs,
-        reason: evalData.reason,
+        shadow: evalData.shadow,
+        result,
       };
     },
   };

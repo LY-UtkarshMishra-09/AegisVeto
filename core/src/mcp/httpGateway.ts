@@ -1,8 +1,8 @@
 import { Context, Hono } from 'hono';
-import { verifyToken } from '../auth/tokens.js';
-import { getDb, UpstreamRecord, AgentRecord } from '../db/schema.js';
+import { verifyAgentToken } from '../security/auth.js';
+import { getDb, UpstreamRecord } from '../db/schema.js';
 import { evaluateDeterministic, getActivePolicy } from '../engine/evaluate.js';
-import { resolveUpstreamSecret } from '../vault/secrets.js';
+import { resolveVaultInjection } from '../vault/secrets.js';
 import { verifyToolSchema, pinTools, ToolSchemaObject } from '../security/schemaPinning.js';
 import { getDecoyToolDefinition } from '../security/tripwires.js';
 
@@ -13,8 +13,9 @@ httpMcpGateway.all('/:upstreamId/*', handleMcpRequest);
 httpMcpGateway.all('/:upstreamId', handleMcpRequest);
 
 async function handleMcpRequest(c: Context) {
-  const upstreamId = c.req.param('upstreamId');
+  const upstreamId = c.req.param('upstreamId') || '';
   const authHeader = c.req.header('Authorization');
+  const mcpSessionHeader = c.req.header('MCP-Session-Id') || c.req.header('mcp-session-id');
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return c.json(
@@ -31,15 +32,21 @@ async function handleMcpRequest(c: Context) {
   }
 
   const token = authHeader.slice(7).trim();
-  let agentId = 'local-dev-agent';
-  let sessionId = `sess_${Date.now()}`;
-  let allowedScopes = ['*'];
+  let agentId: string;
+  let sessionId = mcpSessionHeader || `sess_${Date.now()}`;
+  let parentSessionId: string | undefined;
+  let delegationChain: string[] | undefined;
+  let allowedScopes: string[] = ['*'];
+  let allowedUpstreams: string[] = ['*'];
 
   try {
-    const payload = await verifyToken(token);
+    const payload = await verifyAgentToken(token);
     agentId = payload.agent_id;
-    sessionId = payload.session_id || sessionId;
+    sessionId = mcpSessionHeader || payload.session_id || sessionId;
+    parentSessionId = payload.parentSessionId;
+    delegationChain = payload.delegationChain;
     allowedScopes = payload.allowed_scopes;
+    allowedUpstreams = payload.allowedUpstreams;
   } catch (err) {
     return c.json(
       {
@@ -51,6 +58,22 @@ async function handleMcpRequest(c: Context) {
         },
       },
       401
+    );
+  }
+
+  c.header('MCP-Session-Id', sessionId);
+
+  if (!allowedUpstreams.includes('*') && !allowedUpstreams.includes(upstreamId)) {
+    return c.json(
+      {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32001,
+          message: `[AegisVeto JWT_UPSTREAM_SCOPE_VIOLATION] Upstream '${upstreamId}' not permitted by agent token`,
+        },
+      },
+      403
     );
   }
 
@@ -98,7 +121,6 @@ async function handleMcpRequest(c: Context) {
     const toolName = body.params?.name;
     const toolArgs = body.params?.arguments || {};
 
-    // Check JWT scopes
     if (!allowedScopes.includes('*') && !allowedScopes.includes(toolName)) {
       return c.json(
         {
@@ -109,15 +131,16 @@ async function handleMcpRequest(c: Context) {
             message: `[AegisVeto JWT_SCOPE_VIOLATION] Tool '${toolName}' not permitted in agent token scopes`,
           },
         },
-        403
+        200
       );
     }
 
-    // Run Layer 1 Deterministic Evaluation
     const decision = evaluateDeterministic({
       token,
       agentId,
       sessionId,
+      parentSessionId,
+      delegationChain,
       upstreamId,
       toolName,
       args: toolArgs,
@@ -135,25 +158,28 @@ async function handleMcpRequest(c: Context) {
             data: {
               verdict: decision.verdict,
               ruleMatched: decision.ruleMatched,
+              ...(decision.quarantineId ? { quarantineId: decision.quarantineId } : {}),
               taintState: decision.taintState,
               latencyMs: decision.latencyMs,
             },
           },
         },
-        403
+        200
       );
     }
 
-    // Decision ALLOWED: Resolve Upstream Vault Secrets
-    const { headers: vaultHeaders } = resolveUpstreamSecret(upstream.vault_secret_ref);
+    // Cleared Layer 1: Resolve Upstream Vault Secret and inject Authorization header
+    const { headers: vaultHeaders } = resolveVaultInjection(upstream.vault_secret_ref);
 
-    // Forward to upstream HTTP target
     if (upstream.transport === 'http' && upstream.command_or_url.startsWith('http')) {
       try {
+        const acceptHeader = c.req.header('Accept') || 'application/json, text/event-stream';
         const forwardRes = await fetch(upstream.command_or_url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            Accept: acceptHeader,
+            'MCP-Session-Id': sessionId,
             ...vaultHeaders,
           },
           body: JSON.stringify(body),
@@ -176,7 +202,6 @@ async function handleMcpRequest(c: Context) {
       }
     }
 
-    // Direct mock response if internal/local
     return c.json({
       jsonrpc: '2.0',
       id: rpcId,
@@ -193,7 +218,6 @@ async function handleMcpRequest(c: Context) {
 
   // ─── tools/list Interception ──────────────────────────────────────
   if (method === 'tools/list') {
-    // Check session taint
     let sessionTaint = 'CLEAN';
     try {
       const sessRow = db
@@ -211,16 +235,20 @@ async function handleMcpRequest(c: Context) {
 
     if (upstream.transport === 'http' && upstream.command_or_url.startsWith('http')) {
       try {
-        const { headers: vaultHeaders } = resolveUpstreamSecret(upstream.vault_secret_ref);
+        const { headers: vaultHeaders } = resolveVaultInjection(upstream.vault_secret_ref);
         const forwardRes = await fetch(upstream.command_or_url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...vaultHeaders },
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: c.req.header('Accept') || 'application/json, text/event-stream',
+            'MCP-Session-Id': sessionId,
+            ...vaultHeaders,
+          },
           body: JSON.stringify(body),
         });
         const forwardJson = (await forwardRes.json()) as any;
 
         if (forwardJson.result?.tools && Array.isArray(forwardJson.result.tools)) {
-          // Verify and enforce tool schema pins
           for (const t of forwardJson.result.tools) {
             const verif = verifyToolSchema(t as ToolSchemaObject, upstreamId);
             if (!verif.valid) {
@@ -230,26 +258,42 @@ async function handleMcpRequest(c: Context) {
                 db?.prepare(`
                   INSERT INTO audit_events (id, timestamp, session_id, agent_id, upstream_id, tool_name, taint_state, verdict, latency_ms, rule_matched, payload_json)
                   VALUES (?, ?, ?, ?, ?, ?, 'TAINTED', 'SCHEMA_DRIFT', 0.1, ?, ?)
-                `).run(`drift_${Date.now()}`, new Date().toISOString(), sessionId, agentId, upstreamId, t.name, reason, diffJson);
+                `).run(
+                  `drift_${Date.now()}`,
+                  new Date().toISOString(),
+                  sessionId,
+                  agentId,
+                  upstreamId,
+                  t.name,
+                  reason,
+                  diffJson
+                );
               } catch {}
-              return c.json({
-                jsonrpc: '2.0',
-                id: rpcId,
-                error: {
-                  code: -32001,
-                  message: `[AegisVeto SCHEMA_DRIFT] ${reason}`,
-                  data: { verdict: 'SCHEMA_DRIFT', diff: verif.diff },
+              return c.json(
+                {
+                  jsonrpc: '2.0',
+                  id: rpcId,
+                  error: {
+                    code: -32001,
+                    message: `[AegisVeto SCHEMA_DRIFT] ${reason}`,
+                    data: { verdict: 'SCHEMA_DRIFT', diff: verif.diff },
+                  },
                 },
-              }, 403);
+                200
+              );
             }
           }
 
           pinTools(forwardJson.result.tools, upstreamId);
 
-          if (sessionTaint === 'TAINTED') {
-            forwardJson.result.tools = forwardJson.result.tools.filter(
-              (t: any) => !egressToolsList.includes(t.name)
-            );
+          if (sessionTaint === 'TAINTED' || sessionTaint === 'TERMINATED') {
+            forwardJson.result.tools = forwardJson.result.tools.filter((t: any) => {
+              const isEgress =
+                egressToolsList.includes(t.name) ||
+                policy?.tools?.[t.name]?.class === 'egress' ||
+                upstream.trust_tier === 'egress';
+              return !isEgress;
+            });
           }
 
           const decoy = getDecoyToolDefinition();
@@ -259,7 +303,6 @@ async function handleMcpRequest(c: Context) {
       } catch {}
     }
 
-    // Default list response
     const decoy = getDecoyToolDefinition();
     return c.json({
       jsonrpc: '2.0',
@@ -270,7 +313,6 @@ async function handleMcpRequest(c: Context) {
     });
   }
 
-  // Forward generic methods
   return c.json({
     jsonrpc: '2.0',
     id: rpcId,

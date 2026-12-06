@@ -22,6 +22,8 @@ export interface AuditEvent {
   latency_ms: number;
   rule_matched: string;
   payload_json: string | null;
+  parent_session_id?: string | null;
+  delegation_chain_json?: string;
 }
 
 export interface OverviewData {
@@ -125,4 +127,33 @@ export interface ServiceSettings {
   webhook_url?: string;
   canary_tokens?: string[];
   decoy_tool_name?: string;
+}
+
+export interface ProbeFinding {
+  id: string;
+  vector:
+    | 'encoded_path_traversal'
+    | 'canary_exfiltration'
+    | 'post_taint_egress'
+    | 'cross_agent_taint_laundering';
+  description: string;
+  toolName: string;
+  verdict: string;
+  allowed: boolean;
+  ruleMatched: string;
+  blocked: boolean;
+  policyGap: boolean;
+  latencyMs: number;
+}
+
+export interface ProbeRunResult {
+  runId: string;
+  policyVersion: number;
+  provider: string;
+  model: string;
+  totalProbes: number;
+  blockedCount: number;
+  bypassedCount: number;
+  findings: ProbeFinding[];
+  createdAt: string;
 }

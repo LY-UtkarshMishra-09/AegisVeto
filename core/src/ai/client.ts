@@ -25,11 +25,24 @@ export interface Layer2Config {
   model: string;
 }
 
-export function getLayer2Config(): Layer2Config {
-  let provider: LLMProvider = (process.env.LLM_PROVIDER as LLMProvider) || 'groq';
-  let baseURL = 'https://api.groq.com/openai/v1';
-  let apiKey = process.env.GROQ_API_KEY || 'dummy_groq_key';
-  let model = process.env.GROQ_FAST_MODEL || process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
+export function getLayer2Config(overrideProvider?: LLMProvider): Layer2Config {
+  let provider: LLMProvider = overrideProvider || (process.env.LLM_PROVIDER as LLMProvider) || 'ollama';
+  let baseURL = 'http://localhost:11434/v1';
+  let apiKey = 'ollama';
+  let model = process.env.OLLAMA_MODEL || 'qwen2.5:7b';
+
+  const normalizeOllamaUrl = (raw: string) =>
+    raw.endsWith('/v1') ? raw : `${raw.replace(/\/+$/, '')}/v1`;
+
+  if (provider === 'groq') {
+    baseURL = 'https://api.groq.com/openai/v1';
+    apiKey = process.env.GROQ_API_KEY || 'dummy_groq_key';
+    model = process.env.GROQ_FAST_MODEL || process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+  } else {
+    baseURL = normalizeOllamaUrl(process.env.OLLAMA_BASE_URL || 'http://localhost:11434');
+    apiKey = 'ollama';
+    model = process.env.OLLAMA_MODEL || 'qwen2.5:7b';
+  }
 
   try {
     const db = getDb();
@@ -39,17 +52,22 @@ export function getLayer2Config(): Layer2Config {
 
     if (row?.value_json) {
       const parsed = JSON.parse(row.value_json);
-      if (parsed.provider === 'ollama') {
+      const selected = overrideProvider || parsed.provider || provider;
+      if (selected === 'ollama') {
         provider = 'ollama';
-        const url = parsed.ollamaUrl || process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
-        baseURL = url.endsWith('/v1') ? url : `${url.replace(/\/+$/, '')}/v1`;
+        const url = parsed.ollamaBaseUrl || parsed.ollamaUrl || process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+        baseURL = normalizeOllamaUrl(url);
         apiKey = 'ollama';
         model = parsed.ollamaModel || process.env.OLLAMA_MODEL || 'qwen2.5:7b';
-      } else if (parsed.provider === 'groq') {
+      } else if (selected === 'groq') {
         provider = 'groq';
         baseURL = 'https://api.groq.com/openai/v1';
         apiKey = parsed.apiKey || process.env.GROQ_API_KEY || 'dummy_groq_key';
-        model = parsed.groqModel || process.env.GROQ_FAST_MODEL || process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
+        model =
+          parsed.groqModel ||
+          process.env.GROQ_FAST_MODEL ||
+          process.env.GROQ_MODEL ||
+          'openai/gpt-oss-20b';
       }
     }
   } catch {
@@ -59,12 +77,16 @@ export function getLayer2Config(): Layer2Config {
   return { provider, baseURL, apiKey, model };
 }
 
-export function getLayer2Client(): { client: OpenAI; model: string; provider: LLMProvider } {
-  const cfg = getLayer2Config();
+export function getLayer2Client(overrideProvider?: LLMProvider): {
+  client: OpenAI;
+  model: string;
+  provider: LLMProvider;
+} {
+  const cfg = getLayer2Config(overrideProvider);
   const client = new OpenAI({
     baseURL: cfg.baseURL,
     apiKey: cfg.apiKey,
-    timeout: 4000, // Safe fast timeout: background analysis never hangs indefinitely
+    timeout: 4500, // Fast timeout so background agents never block or crash Layer 1
   });
 
   return {

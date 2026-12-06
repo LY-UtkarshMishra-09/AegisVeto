@@ -1,14 +1,15 @@
 import * as jose from 'jose';
 import { z } from 'zod';
 import crypto from 'node:crypto';
+import { mintAgentToken, verifyAgentToken } from '../security/auth.js';
+import { getDb, AgentRecord } from '../db/schema.js';
 
-// EdDSA key pair generated once at startup or stored in memory
-let privateKey: Parameters<typeof jose.SignJWT.prototype.sign>[0];
-let publicKey: Parameters<typeof jose.jwtVerify>[1];
+let fallbackPrivateKey: Parameters<typeof jose.SignJWT.prototype.sign>[0];
+let fallbackPublicKey: Parameters<typeof jose.jwtVerify>[1];
 let keyFingerprint = 'ed25519-default';
 
 const ISSUER = 'aegisveto.security.local';
-const DEFAULT_TTL_SEC = 900; // 15 minutes
+const DEFAULT_TTL_SEC = 3600;
 
 export const TokenRequestSchema = z.object({
   agent_id: z.string().optional().default('local-dev-agent'),
@@ -24,17 +25,17 @@ export interface TokenPayload {
   agent_id: string;
   session_id: string;
   allowed_scopes: string[];
+  allowedUpstreams?: string[];
   max_calls: number;
 }
 
 export async function initKeys(): Promise<void> {
   const kp = await jose.generateKeyPair('EdDSA');
-  privateKey = kp.privateKey;
-  publicKey = kp.publicKey;
+  fallbackPrivateKey = kp.privateKey;
+  fallbackPublicKey = kp.publicKey;
 
-  // Export public key to compute fingerprint
   try {
-    const spki = await jose.exportSPKI(publicKey);
+    const spki = await jose.exportSPKI(fallbackPublicKey);
     keyFingerprint = crypto.createHash('sha256').update(spki).digest('hex').slice(0, 16);
   } catch {
     keyFingerprint = 'ed25519-active';
@@ -45,12 +46,31 @@ export function getKeyFingerprint(): string {
   return keyFingerprint;
 }
 
-export async function issueToken(req: TokenRequest): Promise<{ token: string; session_id: string; agent_id: string; expires_at: string; key_fingerprint: string }> {
-  if (!privateKey) {
+export async function issueToken(req: TokenRequest): Promise<{
+  token: string;
+  session_id: string;
+  agent_id: string;
+  expires_at: string;
+  key_fingerprint: string;
+}> {
+  const agentId = req.agent_id || 'local-dev-agent';
+  try {
+    const db = getDb();
+    const agent = db.prepare('SELECT id FROM agents WHERE id = ?').get(agentId) as AgentRecord | undefined;
+    if (agent) {
+      return await mintAgentToken(agentId, {
+        sessionId: req.session_id,
+        allowedScopes: req.allowed_scopes ?? ['*'],
+        maxCalls: req.max_calls ?? 100,
+        ttlSec: req.ttl_sec ?? DEFAULT_TTL_SEC,
+      });
+    }
+  } catch {}
+
+  if (!fallbackPrivateKey) {
     await initKeys();
   }
 
-  const agentId = req.agent_id || 'local-dev-agent';
   const sessionId = req.session_id ?? `sess_${crypto.randomBytes(6).toString('hex')}`;
   const ttlSec = req.ttl_sec ?? DEFAULT_TTL_SEC;
   const expiresAt = new Date(Date.now() + ttlSec * 1000);
@@ -60,6 +80,7 @@ export async function issueToken(req: TokenRequest): Promise<{ token: string; se
   const token = await new jose.SignJWT({
     agent_id: agentId,
     session_id: sessionId,
+    allowedUpstreams: ['*'],
     allowed_scopes: allowedScopes,
     max_calls: maxCalls,
   })
@@ -68,7 +89,7 @@ export async function issueToken(req: TokenRequest): Promise<{ token: string; se
     .setIssuer(ISSUER)
     .setSubject(agentId)
     .setExpirationTime(expiresAt)
-    .sign(privateKey);
+    .sign(fallbackPrivateKey);
 
   return {
     token,
@@ -80,15 +101,39 @@ export async function issueToken(req: TokenRequest): Promise<{ token: string; se
 }
 
 export async function verifyToken(token: string): Promise<TokenPayload> {
-  if (!publicKey) {
+  try {
+    const decoded = jose.decodeJwt(token);
+    const agentId = (decoded.sub || decoded.agent_id) as string | undefined;
+    if (agentId) {
+      const db = getDb();
+      const agent = db.prepare('SELECT * FROM agents WHERE id = ?').get(agentId) as AgentRecord | undefined;
+      if (agent?.public_key_pem) {
+        const claims = await verifyAgentToken(token);
+        return {
+          agent_id: claims.agent_id,
+          session_id: claims.session_id || '',
+          allowed_scopes: claims.allowed_scopes,
+          allowedUpstreams: claims.allowedUpstreams,
+          max_calls: claims.max_calls || 100,
+        };
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && (err.message.includes('revoked') || err.message.includes('signature'))) {
+      throw err;
+    }
+  }
+
+  if (!fallbackPublicKey) {
     await initKeys();
   }
 
-  const { payload } = await jose.jwtVerify(token, publicKey, { issuer: ISSUER });
+  const { payload } = await jose.jwtVerify(token, fallbackPublicKey, { issuer: ISSUER });
   return {
     agent_id: (payload.agent_id as string) || (payload.sub as string) || 'local-dev-agent',
     session_id: (payload.session_id as string) || '',
     allowed_scopes: (payload.allowed_scopes as string[]) || ['*'],
+    allowedUpstreams: (payload.allowedUpstreams as string[]) || ['*'],
     max_calls: (payload.max_calls as number) || 100,
   };
 }

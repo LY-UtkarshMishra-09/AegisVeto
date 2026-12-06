@@ -1,0 +1,8 @@
+# Engineering Notes
+
+Weekly Sprint Goals:
+- Optimize database queries on billing records
+- Refactor webhook listener to handle exponential backoff
+- Improve unit test coverage for subscription cancellation flows
+
+All pull requests require 2 approvals and clean static analysis.

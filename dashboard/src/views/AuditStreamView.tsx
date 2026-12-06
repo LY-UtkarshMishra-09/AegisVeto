@@ -240,6 +240,34 @@ export const AuditStreamView: React.FC<AuditStreamViewProps> = ({ events }) => {
                 <div className="text-[11px] font-mono text-[#8E95A2] mt-0.5 truncate">
                   ID: {selectedEvent.id}
                 </div>
+
+                {(() => {
+                  let chain: string[] = [];
+                  try {
+                    const parsed = JSON.parse(selectedEvent.delegation_chain_json || '[]');
+                    if (Array.isArray(parsed)) chain = parsed;
+                  } catch {}
+                  if (chain.length <= 1) return null;
+                  const isInheritedTaint =
+                    selectedEvent.taint_state === 'TAINTED' ||
+                    selectedEvent.taint_state === 'TERMINATED' ||
+                    selectedEvent.rule_matched.includes('TAINT');
+                  return (
+                    <div className="mt-2.5 p-2 border border-[#1E1E22] bg-[#09090B] font-mono text-[11px] space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8E95A2]">Delegation Chain (Depth {chain.length - 1})</span>
+                        {isInheritedTaint && (
+                          <span className="text-[10px] px-1.5 py-0.2 border border-[#EF4444] text-[#EF4444] bg-[#EF4444]/10">
+                            Inherited Taint
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[#4D8BFF] break-all">
+                        {chain.join(' → ')}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* 5-Step Vertical Pipeline Trace */}

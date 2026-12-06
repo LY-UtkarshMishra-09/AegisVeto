@@ -10,8 +10,20 @@ import {
   ToolSchemaObject,
 } from '../core/src/security/schemaPinning.js';
 import { evaluateDeterministic } from '../core/src/engine/evaluate.js';
-import { getDb } from '../core/src/db/schema.js';
+import { getDb, closeDb } from '../core/src/db/schema.js';
 import { checkTripwires, scanForCanaries } from '../core/src/security/tripwires.js';
+
+const testDbPath = path.resolve(process.cwd(), 'aegisveto_test_defenses.db');
+process.env.AEGIS_DB_PATH = testDbPath;
+
+function cleanupTestDb() {
+  closeDb();
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      fs.unlinkSync(`${testDbPath}${suffix}`);
+    } catch {}
+  }
+}
 
 async function testSchemaDriftAndApproval() {
   console.log('\n[1/3] Testing Anti-Rug-Pull: Mid-Session Schema Mutation -> SCHEMA_DRIFT -> Approval...');
@@ -19,12 +31,18 @@ async function testSchemaDriftAndApproval() {
   const upstreamId = 'test-upstream-drift';
   const toolName = 'customer_data_tool';
 
-  // Register test upstream and grant access to local-dev-agent
+  // Register test upstream and test agent in isolated test DB
   const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT OR IGNORE INTO agents (id, name, mode, allowed_upstreams_json, key_fingerprint, status, created_at)
+    VALUES (?, ?, 'enforce', ?, 'test-fp', 'active', ?)
+  `).run('local-dev-agent', 'Test Local Dev Agent', JSON.stringify([upstreamId]), now);
+
   db.prepare(`
     INSERT OR IGNORE INTO upstreams (id, name, transport, command_or_url, trust_tier, status, created_at)
     VALUES (?, ?, 'stdio', 'test', 'trusted', 'active', ?)
-  `).run(upstreamId, 'Test Upstream Drift', new Date().toISOString());
+  `).run(upstreamId, 'Test Upstream Drift', now);
 
   const agentRow = db.prepare('SELECT allowed_upstreams_json FROM agents WHERE id = ?').get('local-dev-agent') as { allowed_upstreams_json: string } | undefined;
   if (agentRow) {
@@ -207,17 +225,23 @@ async function runDefensesSuite() {
   console.log('  AegisVeto Cryptographic Pinning & Tripwire Suite   ');
   console.log('=====================================================');
 
-  await testSchemaDriftAndApproval();
-  await testDecoyTripwire();
-  await testCanaryLeakScanner();
+  try {
+    await testSchemaDriftAndApproval();
+    await testDecoyTripwire();
+    await testCanaryLeakScanner();
 
-  console.log('\n=====================================================');
-  console.log('  ✓ ALL DEFENSE & INTEGRITY CHECKS PASSED');
-  console.log('=====================================================\n');
-  process.exit(0);
+    console.log('\n=====================================================');
+    console.log('  ✓ ALL DEFENSE & INTEGRITY CHECKS PASSED');
+    console.log('=====================================================\n');
+  } finally {
+    cleanupTestDb();
+  }
 }
 
-runDefensesSuite().catch((err) => {
-  console.error('\n❌ DEFENSE TEST FAILED:', err);
-  process.exit(1);
-});
+runDefensesSuite()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('\n❌ DEFENSE TEST FAILED:', err);
+    cleanupTestDb();
+    process.exit(1);
+  });

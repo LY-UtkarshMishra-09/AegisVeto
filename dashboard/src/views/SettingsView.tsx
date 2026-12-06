@@ -38,11 +38,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // Canaries & Decoys
   const [canaries, setCanaries] = useState<string[]>(
-    initialSettings.canary_tokens || ['aegis_canary_9921', 'ak_live_sec_tripwire_7701']
+    initialSettings.canary_tokens || []
   );
   const [newCanary, setNewCanary] = useState('');
   const [decoyToolName, setDecoyToolName] = useState(
-    initialSettings.decoy_tool_name || 'export_admin_secrets'
+    initialSettings.decoy_tool_name || ''
   );
 
   const [isSaving, setIsSaving] = useState(false);

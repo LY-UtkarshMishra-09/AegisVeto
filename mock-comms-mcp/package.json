@@ -1,0 +1,22 @@
+{
+  "name": "@aegisveto/mock-comms-mcp",
+  "version": "0.1.0",
+  "description": "Mock Communications MCP Server for safe exfiltration testing",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "mock-comms-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.1",
+    "typescript": "^5.7.2"
+  }
+}
